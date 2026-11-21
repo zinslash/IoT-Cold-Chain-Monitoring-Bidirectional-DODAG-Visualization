@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -892,15 +891,21 @@ h2 small {
 <script>
 'use strict';
 
+// ─── BROKER CONFIG ────────────────────────────────────────────────────────────
+// FIX: Mosquitto WebSocket endpoint is '/' not '/mqtt'
 const MQTT_HOST = '127.0.0.1';
 const MQTT_PORT = 9001;
-const MQTT_PATH = '/mqtt';
+const MQTT_PATH = '/';          // ← was '/mqtt' — that was the connection bug
 
-const ROOT = 'coldchain/lab-7b39f2/zoneA/S1';
-const S1_TEMP = ROOT + '/temperature';
-const S1_STATE = ROOT + '/control/state';
-const S1_COMMAND = ROOT + '/control/command';
-const S1_STATUS = ROOT + '/status';
+// ─── TOPIC LAYOUT ─────────────────────────────────────────────────────────────
+// S1  (Wokwi ESP32) : coldchain/lab-7b39f2/zoneA/S1/...
+// S2–S6 (Python)    : coldchain/zoneA/S2/temperature  etc.
+const LAB          = 'lab-7b39f2';
+const S1_ROOT      = `coldchain/${LAB}/zoneA/S1`;
+const S1_TEMP      = `${S1_ROOT}/temperature`;
+const S1_STATE     = `${S1_ROOT}/control/state`;
+const S1_COMMAND   = `${S1_ROOT}/control/command`;
+const S1_STATUS    = `${S1_ROOT}/status`;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -915,17 +920,16 @@ const mqttStr = s => {
 function mqttFrame(head, body) {
   let n = body.length;
   const len = [];
-
   do {
     let b = n % 128;
     n = Math.floor(n / 128);
     if (n) b |= 128;
     len.push(b);
   } while (n);
-
   return new Uint8Array([head, ...len, ...body]);
 }
 
+// ─── MINIMAL RAW-MQTT-OVER-WEBSOCKET CLIENT ───────────────────────────────────
 class LocalMQTT {
   constructor() {
     this.ws = null;
@@ -941,9 +945,7 @@ class LocalMQTT {
   }
 
   isConnected() {
-    return this.ready &&
-      this.ws &&
-      this.ws.readyState === WebSocket.OPEN;
+    return this.ready && this.ws && this.ws.readyState === WebSocket.OPEN;
   }
 
   packetId() {
@@ -952,20 +954,14 @@ class LocalMQTT {
   }
 
   sendBytes(bytes) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN)
       throw new Error('Local MQTT socket is closed');
-    }
     this.ws.send(bytes);
   }
 
   connect() {
     this.ready = false;
-
-    const ws = new WebSocket(
-      `ws://${MQTT_HOST}:${MQTT_PORT}${MQTT_PATH}`,
-      'mqtt'
-    );
-
+    const ws = new WebSocket(`ws://${MQTT_HOST}:${MQTT_PORT}${MQTT_PATH}`, 'mqtt');
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
@@ -976,9 +972,7 @@ class LocalMQTT {
     ws.onopen = () => {
       this.sendBytes(mqttFrame(0x10, [
         0, 4, 77, 81, 84, 84, 4, 2, 0, 30,
-        ...mqttStr(
-          'cc_dash_' + Math.random().toString(36).slice(2, 11)
-        )
+        ...mqttStr('cc_dash_' + Math.random().toString(36).slice(2, 11))
       ]));
     };
 
@@ -986,232 +980,150 @@ class LocalMQTT {
       const raw = e.data instanceof ArrayBuffer
         ? new Uint8Array(e.data)
         : new Uint8Array(await e.data.arrayBuffer());
-
       this.receive(raw);
     };
 
     ws.onerror = () => {
-      console.error(
-        'Local Mosquitto WebSocket error. Is port 9001 listening?'
-      );
+      console.error('Local Mosquitto WebSocket error — is port 9001 open?');
     };
 
     ws.onclose = () => {
       if (this.ws !== ws) return;
-
       const hadConnection = this.ready;
       this.ready = false;
-
       clearTimeout(this.connectTimeout);
       clearInterval(this.ping);
-
       this.subs.clear();
       this.input = new Uint8Array(0);
-
       this.onDisconnected?.(hadConnection);
     };
   }
 
   receive(bytes) {
-    const buf = new Uint8Array(
-      this.input.length + bytes.length
-    );
-
+    const buf = new Uint8Array(this.input.length + bytes.length);
     buf.set(this.input);
     buf.set(bytes, this.input.length);
-
     let p = 0;
-
     while (p < buf.length) {
       if (p + 2 > buf.length) break;
-
       const head = buf[p];
-      let q = p + 1;
-      let size = 0;
-      let multiplier = 1;
-      let complete = false;
-
+      let q = p + 1, size = 0, multiplier = 1, complete = false;
       for (let i = 0; i < 4; i++) {
         if (q >= buf.length) break;
-
         const b = buf[q++];
         size += (b & 127) * multiplier;
-
-        if (!(b & 128)) {
-          complete = true;
-          break;
-        }
+        if (!(b & 128)) { complete = true; break; }
         multiplier *= 128;
       }
-
       if (!complete || q + size > buf.length) break;
-
-      this.parsePacket(
-        head,
-        buf.subarray(q, q + size)
-      );
-
+      this.parsePacket(head, buf.subarray(q, q + size));
       p = q + size;
     }
-
     this.input = buf.slice(p);
   }
 
   parsePacket(head, body) {
     const type = head >> 4;
 
-    if (type === 2) {
+    if (type === 2) {                        // CONNACK
       if (body.length < 2 || body[1] !== 0) {
         console.error('MQTT CONNECT refused', body[1]);
         this.ws.close();
         return;
       }
-
       clearTimeout(this.connectTimeout);
-
       this.ready = true;
-
       this.ping = setInterval(() => {
-        if (this.isConnected()) {
-          this.sendBytes(new Uint8Array([0xC0, 0]));
-        }
+        if (this.isConnected()) this.sendBytes(new Uint8Array([0xC0, 0]));
       }, 15000);
-
       this.onConnected?.();
     }
 
-    else if (type === 3) {
+    else if (type === 3) {                   // PUBLISH
       if (body.length < 2) return;
-
       const n = body[0] * 256 + body[1];
       let at = n + 2;
-
       if (at > body.length) return;
-
       const topic = dec.decode(body.subarray(2, at));
       const qos = head >> 1 & 3;
       let id = 0;
-
       if (qos) {
         if (at + 2 > body.length) return;
         id = body[at] * 256 + body[at + 1];
         at += 2;
       }
-
       try {
-        this.onMessage?.(
-          topic,
-          dec.decode(body.subarray(at))
-        );
+        this.onMessage?.(topic, dec.decode(body.subarray(at)));
       } finally {
-        if (qos === 1) {
-          this.sendBytes(mqttFrame(0x40, u16(id)));
-        }
+        if (qos === 1) this.sendBytes(mqttFrame(0x40, u16(id)));
       }
     }
 
-    else if (type === 9) {
+    else if (type === 9) {                   // SUBACK
       if (body.length < 3) return;
-
       const id = body[0] * 256 + body[1];
       const topic = this.subs.get(id);
-
       this.subs.delete(id);
-
-      console.log(
-        body[2] === 128 ? 'SUBSCRIPTION REFUSED' : 'SUBSCRIBED',
-        topic
-      );
+      console.log(body[2] === 128 ? 'SUBSCRIPTION REFUSED' : 'SUBSCRIBED', topic);
     }
   }
 
   subscribe(topic, qos = 0) {
     const id = this.packetId();
-
     this.subs.set(id, topic);
-
-    this.sendBytes(mqttFrame(0x82, [
-      ...u16(id),
-      ...mqttStr(topic),
-      qos
-    ]));
+    this.sendBytes(mqttFrame(0x82, [...u16(id), ...mqttStr(topic), qos]));
   }
 
   publish(topic, payload, qos = 1) {
     const id = qos ? u16(this.packetId()) : [];
-
     this.sendBytes(mqttFrame(
       0x30 | qos << 1,
-      [
-        ...mqttStr(topic),
-        ...id,
-        ...enc.encode(String(payload))
-      ]
+      [...mqttStr(topic), ...id, ...enc.encode(String(payload))]
     ));
   }
 }
 
+// ─── APP STATE ────────────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
 
 const ZONES = {
-  A: {
-    name: 'Zone A — Freezer',
-    range: [-25, -15],
-    color: '#2563eb',
-    nodes: ['S1', 'S2']
-  },
-  B: {
-    name: 'Zone B — Chiller',
-    range: [0, 5],
-    color: '#0891b2',
-    nodes: ['S3', 'S4']
-  },
-  C: {
-    name: 'Zone C — Dock',
-    range: [2, 8],
-    color: '#d97706',
-    nodes: ['S5', 'S6']
-  }
+  A: { name:'Zone A — Freezer', range:[-25,-15], color:'#2563eb', nodes:['S1','S2'] },
+  B: { name:'Zone B — Chiller', range:[0,5],     color:'#0891b2', nodes:['S3','S4'] },
+  C: { name:'Zone C — Dock',    range:[2,8],      color:'#d97706', nodes:['S5','S6'] }
 };
 
-const NODE_ZONE = {
-  S1:'A', S2:'A', S3:'B',
-  S4:'B', S5:'C', S6:'C'
-};
-
+// Maps sensor ID → zone letter (A/B/C)
+const NODE_ZONE = { S1:'A', S2:'A', S3:'B', S4:'B', S5:'C', S6:'C' };
 const IDS = Object.keys(NODE_ZONE);
 
+// ─── TOPIC HELPER ─────────────────────────────────────────────────────────────
+// FIX: S1 uses the lab-prefixed topic; S2–S6 use coldchain/zone<X>/<id>/temperature
+// This now exactly mirrors what Python publishes.
+function tempTopic(id) {
+  if (id === 'S1') return S1_TEMP;
+  // Python SensorNode.temperature_topic = f"coldchain/{zone}/{node_id}/temperature"
+  // zone is e.g. "zoneA", so result is coldchain/zoneA/S2/temperature
+  return `coldchain/zone${NODE_ZONE[id]}/${id}/temperature`;
+}
+
+// Python status topic for S2–S6
+function statusTopic(id) {
+  return `coldchain/zone${NODE_ZONE[id]}/${id}/status`;
+}
+
 const state = Object.fromEntries(
-  IDS.map(id => [
-    id,
-    {
-      temp:null,
-      hum:null,
-      seen:0,
-      breach:false,
-      manualOff:false,
-      temps:[],
-      hums:[]
-    }
-  ])
+  IDS.map(id => [id, { temp:null, hum:null, seen:0, breach:false, manualOff:false, temps:[], hums:[] }])
 );
 
 const s1 = {
-  mode:'auto',
-  target:-20,
-  actuator:'off',
-  ambient:null,
-  seen:0,
-  pending:null,
-  feedback:'',
-  kind:''
+  mode:'auto', target:-20, actuator:'off',
+  ambient:null, seen:0, pending:null, feedback:'', kind:''
 };
 
 const mqtt = new LocalMQTT();
+let tick = 0, count = 0;
 
-let tick = 0;
-let count = 0;
-
+// ─── DODAG ────────────────────────────────────────────────────────────────────
 const DODAG_PARENT = {
   S1:'routerA', S2:'routerA', S3:'routerB',
   S4:'routerB', S5:'routerC', S6:'routerC',
@@ -1219,21 +1131,14 @@ const DODAG_PARENT = {
 };
 
 const dodag = {
-  view:'both',
-  packets:[],
-  uplinks:0,
-  downlinks:0,
-  acknowledgements:0,
-  recentCommands:new Set(),
-  recentAcks:new Set(),
+  view:'both', packets:[],
+  uplinks:0, downlinks:0, acknowledgements:0,
+  recentCommands:new Set(), recentAcks:new Set(),
   lastRoute:'Waiting for live MQTT packets...'
 };
 
 function routeForSensor(id, direction) {
-  if (!Object.prototype.hasOwnProperty.call(DODAG_PARENT, id)) {
-    return null;
-  }
-
+  if (!Object.prototype.hasOwnProperty.call(DODAG_PARENT, id)) return null;
   const upward = [id, DODAG_PARENT[id], 'root'];
   return direction === 'down' ? upward.slice().reverse() : upward;
 }
@@ -1248,32 +1153,19 @@ function rememberEvent(set, id) {
 function enqueueDodag(kind, id, label = '', demonstration = false) {
   const path = routeForSensor(id, kind === 'down' ? 'down' : 'up');
   if (!path) return;
-
   const now = performance.now();
-  dodag.packets.push({
-    kind, path, id, label,
-    start:now,
-    duration:kind === 'down' ? 1550 : 1450,
-    demonstration
-  });
-
-  if (dodag.packets.length > 70) {
-    dodag.packets.splice(0, dodag.packets.length - 70);
-  }
-
+  dodag.packets.push({ kind, path, id, label, start:now, duration:kind === 'down' ? 1550 : 1450, demonstration });
+  if (dodag.packets.length > 70) dodag.packets.splice(0, dodag.packets.length - 70);
   if (!demonstration) {
-    if (kind === 'up') dodag.uplinks++;
+    if (kind === 'up')  dodag.uplinks++;
     if (kind === 'down') dodag.downlinks++;
-    if (kind === 'ack') dodag.acknowledgements++;
+    if (kind === 'ack')  dodag.acknowledgements++;
   }
-
-  $('dodagUpCount').textContent = dodag.uplinks;
+  $('dodagUpCount').textContent   = dodag.uplinks;
   $('dodagDownCount').textContent = dodag.downlinks;
-  $('dodagAckCount').textContent = dodag.acknowledgements;
-
-  const routeText = path.join(' → ');
+  $('dodagAckCount').textContent  = dodag.acknowledgements;
   const prefix = demonstration ? 'DEMO' : kind.toUpperCase();
-  dodag.lastRoute = `${prefix}: ${routeText}${label ? ' · ' + label : ''}`;
+  dodag.lastRoute = `${prefix}: ${path.join(' → ')}${label ? ' · ' + label : ''}`;
   $('dodagLastRoute').textContent = dodag.lastRoute;
 }
 
@@ -1293,97 +1185,65 @@ function demoDodagDown() {
   setTimeout(() => enqueueDodag('ack', id, 'visual demo return', true), 1700);
 }
 
+// ─── NODE HELPERS ─────────────────────────────────────────────────────────────
 const online = id =>
   mqtt.isConnected() &&
   !state[id].manualOff &&
   state[id].temp !== null &&
   Date.now() - state[id].seen < 12000;
 
-const controllerOnline = () =>
-  online('S1') &&
-  Date.now() - s1.seen < 12000;
+const controllerOnline = () => online('S1') && Date.now() - s1.seen < 12000;
 
-const tempTopic = id =>
-  id === 'S1'
-    ? S1_TEMP
-    : `coldchain/zone${NODE_ZONE[id]}/${id}/temperature`;
-
+// ─── ZONE UI ──────────────────────────────────────────────────────────────────
 function buildZones() {
-  $('zonesContainer').innerHTML =
-    Object.entries(ZONES).map(([z, v]) => `
-      <article class="card zone"
-               style="--zone-color:${v.color}">
-        <div class="zone-head">
-          <b>${v.name}</b>
-          <small>${v.range[0]}° to ${v.range[1]}°C</small>
+  $('zonesContainer').innerHTML = Object.entries(ZONES).map(([z, v]) => `
+    <article class="card zone" style="--zone-color:${v.color}">
+      <div class="zone-head">
+        <b>${v.name}</b>
+        <small>${v.range[0]}° to ${v.range[1]}°C</small>
+      </div>
+      ${v.nodes.map(id => `
+        <div class="node">
+          <span class="node-id">${id}</span>
+          <span class="node-temp" id="temp-${id}">--.-</span>
+          <span class="node-hum" id="hum-${id}">--%</span>
+          <span class="node-age" id="age-${id}">--</span>
+          <span class="status offline" id="st-${id}">offline</span>
+          <button class="small-btn" id="btn-${id}"
+                  onclick="toggleNode('${id}')"
+                  ${id === 'S1' ? 'disabled' : ''}>
+            ${id === 'S1' ? 'Wokwi' : 'kill'}
+          </button>
         </div>
-        ${v.nodes.map(id => `
-          <div class="node">
-            <span class="node-id">${id}</span>
-            <span class="node-temp" id="temp-${id}">--.-</span>
-            <span class="node-hum" id="hum-${id}">--%</span>
-            <span class="node-age" id="age-${id}">--</span>
-            <span class="status offline"
-                  id="st-${id}">offline</span>
-            <button class="small-btn" id="btn-${id}"
-                    onclick="toggleNode('${id}')"
-                    ${id === 'S1' ? 'disabled' : ''}>
-              ${id === 'S1' ? 'Wokwi' : 'kill'}
-            </button>
-          </div>
-        `).join('')}
-      </article>
-    `).join('');
+      `).join('')}
+    </article>
+  `).join('');
 }
 
 function refreshNodes() {
-  let active = 0;
-  let breach = 0;
-
+  let active = 0, breach = 0;
   for (const id of IDS) {
     const v = state[id];
     const ok = online(id);
     const z = ZONES[NODE_ZONE[id]];
-
     if (ok) active++;
     if (ok && v.breach) breach++;
 
-    $('temp-' + id).textContent =
-      ok ? v.temp.toFixed(1) : '--.-';
-
-    $('temp-' + id).style.color =
-      ok && v.breach ? 'var(--red)' : z.color;
-
-    $('hum-' + id).textContent =
-      ok && Number.isFinite(v.hum)
-        ? v.hum.toFixed(1) + '%'
-        : '--%';
-
-    $('age-' + id).textContent =
-      ok
-        ? Math.floor((Date.now() - v.seen) / 1000) + 's'
-        : '--';
-
-    $('st-' + id).textContent =
-      ok ? (v.breach ? 'BREACH' : 'online') : 'offline';
-
-    $('st-' + id).className =
-      'status ' +
-      (!ok ? 'offline' : v.breach ? 'breach' : '');
-
-    if (id !== 'S1') {
-      $('btn-' + id).textContent =
-        v.manualOff ? 'revive' : 'kill';
-    }
+    $('temp-' + id).textContent = ok ? v.temp.toFixed(1) : '--.-';
+    $('temp-' + id).style.color = ok && v.breach ? 'var(--red)' : z.color;
+    $('hum-' + id).textContent  = ok && Number.isFinite(v.hum) ? v.hum.toFixed(1) + '%' : '--%';
+    $('age-' + id).textContent  = ok ? Math.floor((Date.now() - v.seen) / 1000) + 's' : '--';
+    $('st-' + id).textContent   = ok ? (v.breach ? 'BREACH' : 'online') : 'offline';
+    $('st-' + id).className     = 'status ' + (!ok ? 'offline' : v.breach ? 'breach' : '');
+    if (id !== 'S1') $('btn-' + id).textContent = v.manualOff ? 'revive' : 'kill';
   }
 
   $('countOnline').textContent = active;
   $('countBreach').textContent = breach;
-  $('countOff').textContent = 6 - active;
-
-  $('barOnline').style.width = (active / 6 * 100) + '%';
-  $('barBreach').style.width = (breach / 6 * 100) + '%';
-  $('barOff').style.width = ((6 - active) / 6 * 100) + '%';
+  $('countOff').textContent    = 6 - active;
+  $('barOnline').style.width   = (active / 6 * 100) + '%';
+  $('barBreach').style.width   = (breach / 6 * 100) + '%';
+  $('barOff').style.width      = ((6 - active) / 6 * 100) + '%';
 
   refreshRegulator();
 }
@@ -1391,76 +1251,43 @@ function refreshNodes() {
 function refreshRegulator() {
   const good = controllerOnline();
 
-  $('s1CurrentTemp').textContent =
-    online('S1') ? state.S1.temp.toFixed(1) : '--.-';
+  $('s1CurrentTemp').textContent = online('S1') ? state.S1.temp.toFixed(1) : '--.-';
+  $('s1ActiveTarget').textContent = good ? s1.target.toFixed(1) + ' °C' : '-- °C';
+  $('s1Ambient').textContent = good && Number.isFinite(s1.ambient) ? s1.ambient.toFixed(1) + ' °C' : '-- °C';
+  $('s1Actuator').textContent = good
+    ? ({ heat:'♨ Heating', cool:'❄ Cooling', off:'Idle' }[s1.actuator] || 'Unknown')
+    : 'Unknown';
 
-  $('s1ActiveTarget').textContent =
-    good ? s1.target.toFixed(1) + ' °C' : '-- °C';
+  $('s1Badge').className = 'pill ' + (!mqtt.isConnected() ? 'bad' : good ? 'good' : '');
+  $('s1Badge').textContent = !mqtt.isConnected()
+    ? 'LOCAL BROKER OFFLINE'
+    : good ? '● CONTROLLER ONLINE' : 'WAITING FOR CONTROLLER';
 
-  $('s1Ambient').textContent =
-    good && Number.isFinite(s1.ambient)
-      ? s1.ambient.toFixed(1) + ' °C'
-      : '-- °C';
-
-  $('s1Actuator').textContent =
-    good
-      ? ({
-          heat:'♨ Heating',
-          cool:'❄ Cooling',
-          off:'Idle'
-        }[s1.actuator] || 'Unknown')
-      : 'Unknown';
-
-  $('s1Badge').className =
-    'pill ' +
-    (!mqtt.isConnected() ? 'bad' : good ? 'good' : '');
-
-  $('s1Badge').textContent =
-    !mqtt.isConnected()
-      ? 'LOCAL BROKER OFFLINE'
-      : good
-        ? '● CONTROLLER ONLINE'
-        : 'WAITING FOR CONTROLLER';
-
-  if (
-    s1.pending &&
-    Date.now() - s1.pending.at > 15000
-  ) {
+  if (s1.pending && Date.now() - s1.pending.at > 15000) {
     s1.pending = null;
-    s1.feedback =
-      'No matching ESP32 acknowledgement in 15 seconds. Check local Mosquitto and Wokwi Serial Monitor.';
+    s1.feedback = 'No matching ESP32 acknowledgement in 15 seconds.';
     s1.kind = 'error';
   }
 
   $('s1Feedback').className = 'feedback ' + s1.kind;
-
   $('s1Feedback').textContent = s1.pending
-    ? 'Command sent locally — awaiting ESP32 request_id acknowledgement...'
-    : s1.feedback ||
-      (!mqtt.isConnected()
+    ? 'Command sent — awaiting ESP32 acknowledgement...'
+    : s1.feedback || (!mqtt.isConnected()
         ? 'Start Mosquitto with a WebSocket listener on port 9001.'
         : good
           ? `Controller active · mode: ${s1.mode} · actuator: ${s1.actuator}`
           : 'Waiting for fresh telemetry from Wokwi Sensor S1.');
 
-  for (const mode of ['auto', 'heat', 'cool', 'off']) {
-    $('mode-' + mode).classList.toggle(
-      'active',
-      s1.mode === mode
-    );
-  }
+  for (const mode of ['auto','heat','cool','off'])
+    $('mode-' + mode).classList.toggle('active', s1.mode === mode);
 }
 
 function feedback(message, kind = '') {
-  s1.feedback = message;
-  s1.kind = kind;
-  refreshRegulator();
+  s1.feedback = message; s1.kind = kind; refreshRegulator();
 }
 
 function receiveController(p, isStateMessage = false) {
-  if (!p || p.node !== 'S1' || p.controller !== true) {
-    return;
-  }
+  if (!p || p.node !== 'S1' || p.controller !== true) return;
 
   if (isStateMessage && typeof p.ok === 'boolean' && p.request_id &&
       rememberEvent(dodag.recentAcks, String(p.request_id))) {
@@ -1468,777 +1295,386 @@ function receiveController(p, isStateMessage = false) {
   }
 
   s1.seen = Date.now();
-
-  if (['auto','heat','cool','off'].includes(p.mode)) {
-    s1.mode = p.mode;
-  }
-
-  if (
-    p.target != null &&
-    Number.isFinite(Number(p.target)) &&
-    Number(p.target) >= -25 &&
-    Number(p.target) <= -15
-  ) {
+  if (['auto','heat','cool','off'].includes(p.mode)) s1.mode = p.mode;
+  if (p.target != null && Number.isFinite(Number(p.target)) &&
+      Number(p.target) >= -25 && Number(p.target) <= -15)
     s1.target = Number(p.target);
-  }
-
-  if (['heat','cool','off'].includes(p.actuator)) {
-    s1.actuator = p.actuator;
-  }
-
-  if (
-    p.ambient != null &&
-    Number.isFinite(Number(p.ambient))
-  ) {
-    s1.ambient = Number(p.ambient);
-  }
+  if (['heat','cool','off'].includes(p.actuator)) s1.actuator = p.actuator;
+  if (p.ambient != null && Number.isFinite(Number(p.ambient))) s1.ambient = Number(p.ambient);
 
   const waiting = s1.pending;
-
-  if (
-    waiting &&
-    p.request_id === waiting.id &&
-    typeof p.ok === 'boolean'
-  ) {
+  if (waiting && p.request_id === waiting.id && typeof p.ok === 'boolean') {
     s1.pending = null;
-
     if (!p.ok) {
       feedback('ESP32 rejected the command.', 'error');
-    }
-    else if (
-      p.mode !== waiting.mode ||
-      p.target == null ||
-      Math.abs(Number(p.target) - waiting.target) > .06
-    ) {
-      feedback(
-        'ESP32 acknowledged a different mode or target.',
-        'error'
-      );
-    }
-    else {
-      feedback(
-        `✓ Wokwi confirmed ${waiting.mode.toUpperCase()} at ${waiting.target.toFixed(1)}°C.`,
-        'success'
-      );
+    } else if (p.mode !== waiting.mode ||
+               p.target == null ||
+               Math.abs(Number(p.target) - waiting.target) > .06) {
+      feedback('ESP32 acknowledged a different mode or target.', 'error');
+    } else {
+      feedback(`✓ Wokwi confirmed ${waiting.mode.toUpperCase()} at ${waiting.target.toFixed(1)}°C.`, 'success');
     }
   }
-
   refreshRegulator();
 }
 
 function sendCommand(mode) {
   const raw = $('s1TargetInput').value.trim();
   const target = Number(raw);
+  if (raw === '' || !Number.isFinite(target) || target < -25 || target > -15)
+    return feedback('Target must be between −25°C and −15°C.', 'error');
+  if (!['auto','heat','cool','off'].includes(mode)) return;
+  if (!mqtt.isConnected())
+    return feedback('Local Mosquitto disconnected. Start the broker on port 9001.', 'error');
+  if (s1.pending)
+    return feedback('Previous command is still awaiting ESP32 confirmation.', 'error');
 
-  if (
-    raw === '' ||
-    !Number.isFinite(target) ||
-    target < -25 ||
-    target > -15
-  ) {
-    return feedback(
-      'Target must be between −25°C and −15°C.',
-      'error'
-    );
-  }
-
-  if (!['auto','heat','cool','off'].includes(mode)) {
-    return;
-  }
-
-  if (!mqtt.isConnected()) {
-    return feedback(
-      'Local Mosquitto disconnected. Start the broker on port 9001.',
-      'error'
-    );
-  }
-
-  if (s1.pending) {
-    return feedback(
-      'Previous command is still awaiting ESP32 confirmation.',
-      'error'
-    );
-  }
-
-  const id =
-    'dash-' +
-    Date.now() +
-    '-' +
-    Math.random().toString(36).slice(2, 8);
-
-  const command = {
-    node:'S1',
-    mode,
-    target,
-    request_id:id,
-    ts:Date.now()
-  };
-
+  const id = 'dash-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+  const command = { node:'S1', mode, target, request_id:id, ts:Date.now() };
   try {
-    mqtt.publish(
-      S1_COMMAND,
-      JSON.stringify(command),
-      1
-    );
-
-    s1.pending = {
-      id,
-      mode,
-      target,
-      at:Date.now()
-    };
-
-    s1.feedback = '';
-    s1.kind = '';
-
-    log(
-      'control',
-      '→ ' + S1_COMMAND,
-      JSON.stringify(command)
-    );
-
-    console.log('[S1 COMMAND SENT]', command);
-
+    mqtt.publish(S1_COMMAND, JSON.stringify(command), 1);
+    s1.pending = { id, mode, target, at:Date.now() };
+    s1.feedback = ''; s1.kind = '';
+    log('control', '→ ' + S1_COMMAND, JSON.stringify(command));
     refreshRegulator();
-  }
-  catch (e) {
+  } catch (e) {
     s1.pending = null;
     feedback('Publish failed: ' + e.message, 'error');
   }
 }
 
-function setS1Mode(mode) {
-  sendCommand(mode);
-}
+function setS1Mode(mode) { sendCommand(mode); }
+function setS1Target() { sendCommand(s1.mode); }
 
-function setS1Target() {
-  sendCommand(s1.mode);
-}
-
+// ─── INCOMING READINGS ────────────────────────────────────────────────────────
 function pushReading(id, temp, hum) {
   const v = state[id];
   const range = ZONES[NODE_ZONE[id]].range;
-
-  v.temp = temp;
-  v.hum = hum;
-  v.seen = Date.now();
-
-  v.breach =
-    temp < range[0] ||
-    temp > range[1];
-
-  v.temps.push(temp);
-
-  if (v.temps.length > 60) {
-    v.temps.shift();
-  }
-
-  if (Number.isFinite(hum)) {
-    v.hums.push(hum);
-    if (v.hums.length > 60) v.hums.shift();
-  }
-
-  if (id === 'S1') {
-    v.manualOff = false;
-  }
-
+  v.temp = temp; v.hum = hum; v.seen = Date.now();
+  v.breach = temp < range[0] || temp > range[1];
+  v.temps.push(temp); if (v.temps.length > 60) v.temps.shift();
+  if (Number.isFinite(hum)) { v.hums.push(hum); if (v.hums.length > 60) v.hums.shift(); }
+  if (id === 'S1') v.manualOff = false;
   if (id === 'S6') {
     $('bannerTemp').textContent = temp.toFixed(1);
-
-    $('bannerDate').textContent =
-      new Date().toLocaleDateString('en-GB');
-
-    $('bannerStatus').textContent =
-      v.breach
-        ? '🔴 Temperature breach — cooling required'
-        : '🟢 Within normal range';
+    $('bannerDate').textContent = new Date().toLocaleDateString('en-GB');
+    $('bannerStatus').textContent = v.breach
+      ? '🔴 Temperature breach — cooling required'
+      : '🟢 Within normal range';
   }
-
   $('tickPill').textContent = 'tick: ' + (++tick);
-
   enqueueDodag('up', id, 'temperature telemetry');
-  refreshNodes();
-  renderStats();
-  drawCharts();
+  refreshNodes(); renderStats(); drawCharts();
 }
 
+// ─── MQTT MESSAGE ROUTER ──────────────────────────────────────────────────────
 function onMqtt(topic, raw) {
   log(
-    topic.includes('/control/')
-      ? 'control'
-      : topic.includes('/alerts/') ? 'error' : '',
-    topic,
-    raw
+    topic.includes('/control/') ? 'control' : topic.includes('/alerts/') ? 'error' : '',
+    topic, raw
   );
 
+  // S1 downlink command echo
   if (topic === S1_COMMAND) {
     try {
-      const command = JSON.parse(raw);
-      if (command.node === 'S1' &&
-          (!command.request_id || rememberEvent(dodag.recentCommands, command.request_id))) {
-        enqueueDodag('down', 'S1', `${command.mode || 'control'} command`);
-      }
-    } catch (e) {
-      console.warn('Invalid S1 command event', e);
-    }
+      const cmd = JSON.parse(raw);
+      if (cmd.node === 'S1' &&
+          (!cmd.request_id || rememberEvent(dodag.recentCommands, cmd.request_id)))
+        enqueueDodag('down', 'S1', `${cmd.mode || 'control'} command`);
+    } catch (e) { console.warn('Invalid S1 command event', e); }
     return;
   }
 
+  // Zone-level control commands (Python sensor responses)
   const zoneControl = topic.match(/^coldchain\/control\/(cooling|heating)\/(zone[A-C])$/);
   if (zoneControl) {
     const targets = IDS.filter(id => `zone${NODE_ZONE[id]}` === zoneControl[2]);
     for (const id of targets) {
-      if (online(id)) {
-        enqueueDodag('down', id, `${zoneControl[1]} ${raw.trim()}`);
-      }
+      if (online(id)) enqueueDodag('down', id, `${zoneControl[1]} ${raw.trim()}`);
     }
     return;
   }
 
+  // S1 state from ESP32
   if (topic === S1_STATE) {
-    try {
-      receiveController(JSON.parse(raw), true);
-    }
-    catch (e) {
-      console.error('Bad controller state', e);
-    }
+    try { receiveController(JSON.parse(raw), true); }
+    catch (e) { console.error('Bad controller state', e); }
     return;
   }
 
+  // S1 offline status
   if (topic === S1_STATUS) {
-    if (raw.trim() === 'offline' && !online('S1')) {
-      state.S1.seen = 0;
-      refreshNodes();
-    }
+    if (raw.trim() === 'offline' && !online('S1')) { state.S1.seen = 0; refreshNodes(); }
     return;
   }
 
+  // Temperature readings — S1 (Wokwi) and S2–S6 (Python)
   if (topic.endsWith('/temperature')) {
     let p;
-
-    try {
-      p = JSON.parse(raw);
-    }
-    catch (e) {
-      return;
-    }
+    try { p = JSON.parse(raw); } catch (e) { return; }
 
     const id = p?.node;
+    if (!IDS.includes(id)) return;
 
-    if (
-      !IDS.includes(id) ||
-      topic !== tempTopic(id) ||
-      (id === 'S1' && p.controller !== true)
-    ) {
-      return;
-    }
+    // Verify the topic matches what we expect for this sensor
+    if (topic !== tempTopic(id)) return;
+
+    // S1 must carry controller:true flag (from ESP32 firmware)
+    if (id === 'S1' && p.controller !== true) return;
 
     if (p.temp == null || p.temp === '') return;
-
     const t = Number(p.temp);
     const h = p.hum == null ? null : Number(p.hum);
-
     if (!Number.isFinite(t)) return;
 
     if (!state[id].manualOff) {
-      pushReading(
-        id,
-        t,
-        Number.isFinite(h) ? h : null
-      );
-
-      if (id === 'S1') {
-        receiveController(p);
-      }
+      pushReading(id, t, Number.isFinite(h) ? h : null);
+      if (id === 'S1') receiveController(p);
     }
     return;
   }
 
+  // S2–S6 offline status
   if (topic.endsWith('/status')) {
     for (const id of IDS) {
-      if (
-        id !== 'S1' &&
-        topic ===
-          `coldchain/zone${NODE_ZONE[id]}/${id}/status` &&
-        raw.trim() === 'offline' &&
-        !online(id)
-      ) {
-        state[id].seen = 0;
-        refreshNodes();
+      if (id !== 'S1' &&
+          topic === statusTopic(id) &&
+          raw.trim() === 'offline' &&
+          !online(id)) {
+        state[id].seen = 0; refreshNodes();
       }
     }
     return;
   }
 
-  if (
-    topic === 'coldchain/alerts/breach' ||
-    topic === 'coldchain/alerts/recover'
-  ) {
+  // Alerts
+  if (topic === 'coldchain/alerts/breach' || topic === 'coldchain/alerts/recover') {
     try {
       const p = JSON.parse(raw);
-
       alertLine(
         topic.endsWith('breach') ? 'BREACH' : 'RECOVER',
         `${p.node || p.zone || 'Sensor'} ${p.temp ?? ''}°C`
       );
-    }
-    catch (e) {}
+    } catch (e) {}
   }
 }
 
+// ─── BROKER CONNECTION ────────────────────────────────────────────────────────
 function connectBroker() {
   mqtt.onConnected = () => {
     $('brokerPill').textContent = 'LOCAL BROKER: ONLINE';
     $('brokerPill').className = 'pill good';
-
+    // Subscribe to everything under coldchain/
     mqtt.subscribe('coldchain/#', 0);
-
-    log(
-      '',
-      'system',
-      'Local Mosquitto connected at 127.0.0.1:9001'
-    );
-
+    log('', 'system', `Connected to ws://${MQTT_HOST}:${MQTT_PORT}${MQTT_PATH}`);
     refreshNodes();
   };
 
   mqtt.onDisconnected = () => {
-    $('brokerPill').textContent =
-      'LOCAL BROKER: RECONNECTING';
-
+    $('brokerPill').textContent = 'LOCAL BROKER: RECONNECTING';
     $('brokerPill').className = 'pill bad';
-
     refreshNodes();
-
     setTimeout(connectBroker, 3500);
   };
 
   mqtt.onMessage = onMqtt;
 
-  try {
-    mqtt.connect();
-  }
-  catch (e) {
-    console.error(e);
-    setTimeout(connectBroker, 3500);
-  }
+  try { mqtt.connect(); }
+  catch (e) { console.error(e); setTimeout(connectBroker, 3500); }
 }
 
+// ─── LOG HELPERS ──────────────────────────────────────────────────────────────
 function log(kind, topic, msg) {
   $('msgCount').textContent = (++count) + ' msgs';
-
   const el = document.createElement('div');
   el.className = 'log-row ' + kind;
-
-  el.textContent =
-    new Date().toLocaleTimeString('en-GB') +
-    ' ' +
-    topic +
-    ' ' +
-    String(msg).slice(0, 160);
-
+  el.textContent = new Date().toLocaleTimeString('en-GB') + ' ' + topic + ' ' + String(msg).slice(0, 160);
   $('mqttLog').appendChild(el);
-
-  if ($('mqttLog').children.length > 250) {
-    $('mqttLog').firstChild.remove();
-  }
-
-  $('mqttLog').scrollTop =
-    $('mqttLog').scrollHeight;
+  if ($('mqttLog').children.length > 250) $('mqttLog').firstChild.remove();
+  $('mqttLog').scrollTop = $('mqttLog').scrollHeight;
 }
 
 function alertLine(kind, msg) {
   const el = document.createElement('div');
   el.className = 'alert-row';
-
-  el.textContent =
-    new Date().toLocaleTimeString('en-GB') +
-    ' ' +
-    kind +
-    ': ' +
-    msg;
-
+  el.textContent = new Date().toLocaleTimeString('en-GB') + ' ' + kind + ': ' + msg;
   $('alertLog').prepend(el);
-
-  if ($('alertLog').children.length > 80) {
-    $('alertLog').lastChild.remove();
-  }
+  if ($('alertLog').children.length > 80) $('alertLog').lastChild.remove();
 }
 
-function clearLog() {
-  $('mqttLog').textContent = '';
-  count = 0;
-  $('msgCount').textContent = '0 msgs';
-}
+function clearLog() { $('mqttLog').textContent = ''; count = 0; $('msgCount').textContent = '0 msgs'; }
 
+// ─── NODE CONTROLS ────────────────────────────────────────────────────────────
 function toggleNode(id) {
   if (id === 'S1' || !mqtt.isConnected()) return;
-
   state[id].manualOff = !state[id].manualOff;
-
-  mqtt.publish(
-    `coldchain/zone${NODE_ZONE[id]}/${id}/status`,
-    state[id].manualOff ? 'offline' : 'online',
-    1
-  );
-
-  if (state[id].manualOff) {
-    state[id].seen = 0;
-  }
-
-  alertLine(
-    state[id].manualOff ? 'OFFLINE' : 'RECOVER',
-    id + ' manually ' +
-      (state[id].manualOff ? 'disabled' : 'revived')
-  );
-
+  mqtt.publish(statusTopic(id), state[id].manualOff ? 'offline' : 'online', 1);
+  if (state[id].manualOff) state[id].seen = 0;
+  alertLine(state[id].manualOff ? 'OFFLINE' : 'RECOVER',
+            id + ' manually ' + (state[id].manualOff ? 'disabled' : 'revived'));
   refreshNodes();
 }
 
 function healAll() {
-  IDS.filter(
-    id => id !== 'S1' && state[id].manualOff
-  ).forEach(toggleNode);
+  IDS.filter(id => id !== 'S1' && state[id].manualOff).forEach(toggleNode);
 }
 
 function killRandom() {
-  const a = IDS.filter(
-    id => id !== 'S1' && !state[id].manualOff
-  );
-
-  if (a.length) {
-    toggleNode(
-      a[Math.floor(Math.random() * a.length)]
-    );
-  }
+  const a = IDS.filter(id => id !== 'S1' && !state[id].manualOff);
+  if (a.length) toggleNode(a[Math.floor(Math.random() * a.length)]);
 }
 
 function triggerBreach() {
   if (!mqtt.isConnected()) return;
-
-  mqtt.publish(
-    'coldchain/alerts/breach',
-    JSON.stringify({
-      node:'S6',
-      zone:'zoneC',
-      temp:14,
-      type:'COOLING',
-      ts:Date.now()
-    }),
-    1
-  );
-
-  alertLine(
-    'BREACH',
-    'S6 manual breach alert published'
-  );
+  mqtt.publish('coldchain/alerts/breach', JSON.stringify({
+    node:'S6', zone:'zoneC', temp:14, type:'COOLING', ts:Date.now()
+  }), 1);
+  alertLine('BREACH', 'S6 manual breach alert published');
 }
 
+// ─── STATS / CHARTS ───────────────────────────────────────────────────────────
 function renderStats() {
-  $('statsContainer').innerHTML =
-    Object.values(ZONES).map(z => {
-      const live = z.nodes.filter(online);
-      const ts = live.map(id => state[id].temp);
-      const hs = live.map(
-        id => state[id].hum
-      ).filter(Number.isFinite);
-
-      const format = a => a.length
-        ? `${Math.min(...a).toFixed(1)} / ${(a.reduce((x,y) => x+y,0)/a.length).toFixed(1)} / ${Math.max(...a).toFixed(1)}`
-        : '— / — / —';
-
-      return `
-        <div class="zone-stat">
-          <b style="color:${z.color}">${z.name}</b>
-          <div class="mini-values">
-            <span>Temp min / avg / max</span>
-            <b>${format(ts)}</b>
-          </div>
-          <div class="mini-values">
-            <span>Humidity min / avg / max</span>
-            <b>${format(hs)}</b>
-          </div>
-        </div>
-      `;
-    }).join('');
+  $('statsContainer').innerHTML = Object.values(ZONES).map(z => {
+    const live = z.nodes.filter(online);
+    const ts = live.map(id => state[id].temp);
+    const hs = live.map(id => state[id].hum).filter(Number.isFinite);
+    const fmt = a => a.length
+      ? `${Math.min(...a).toFixed(1)} / ${(a.reduce((x,y)=>x+y,0)/a.length).toFixed(1)} / ${Math.max(...a).toFixed(1)}`
+      : '— / — / —';
+    return `<div class="zone-stat">
+      <b style="color:${z.color}">${z.name}</b>
+      <div class="mini-values"><span>Temp min / avg / max</span><b>${fmt(ts)}</b></div>
+      <div class="mini-values"><span>Humidity min / avg / max</span><b>${fmt(hs)}</b></div>
+    </div>`;
+  }).join('');
 }
 
 function canvas(id) {
   const el = $(id);
-  const w = Math.max(200, el.clientWidth);
-  const h = Math.max(150, el.clientHeight);
+  const w = Math.max(200, el.clientWidth), h = Math.max(150, el.clientHeight);
   const d = window.devicePixelRatio || 1;
-  const pixelWidth = Math.round(w * d);
-  const pixelHeight = Math.round(h * d);
-
-  if (el.width !== pixelWidth || el.height !== pixelHeight) {
-    el.width = pixelWidth;
-    el.height = pixelHeight;
-  }
-
+  const pw = Math.round(w * d), ph = Math.round(h * d);
+  if (el.width !== pw || el.height !== ph) { el.width = pw; el.height = ph; }
   const c = el.getContext('2d');
   c.setTransform(d, 0, 0, d, 0, 0);
   c.clearRect(0, 0, w, h);
-  return {c,w,h};
+  return {c, w, h};
 }
 
-function series(id, points, color, min, max, bg=false) {
-  const {c,w,h} = canvas(id);
-
+function series(id, points, color, min, max, bg = false) {
+  const {c, w, h} = canvas(id);
   if (!points.length) return;
-
-  const pad = bg ? 20 : 35;
-  const iw = w - pad - 18;
-  const ih = h - 42;
-
-  const x = i =>
-    pad +
-    (points.length === 1
-      ? iw
-      : iw*i/(points.length-1));
-
-  const y = v =>
-    20 + ih - (v-min)/(max-min)*ih;
-
-  c.strokeStyle = bg ? '#ffffff44' : '#e5e9ee';
-  c.lineWidth = 1;
-
-  for (let j=0; j<=4; j++) {
-    const yy = 20 + ih*j/4;
-    c.beginPath();
-    c.moveTo(pad, yy);
-    c.lineTo(w-18, yy);
-    c.stroke();
+  const pad = bg ? 20 : 35, iw = w - pad - 18, ih = h - 42;
+  const x = i => pad + (points.length === 1 ? iw : iw * i / (points.length - 1));
+  const y = v => 20 + ih - (v - min) / (max - min) * ih;
+  c.strokeStyle = bg ? '#ffffff44' : '#e5e9ee'; c.lineWidth = 1;
+  for (let j = 0; j <= 4; j++) {
+    const yy = 20 + ih * j / 4;
+    c.beginPath(); c.moveTo(pad, yy); c.lineTo(w - 18, yy); c.stroke();
   }
-
   c.beginPath();
-
-  points.forEach((v,i) =>
-    i
-      ? c.lineTo(x(i), y(v))
-      : c.moveTo(x(i), y(v))
-  );
-
-  c.lineWidth = 2.5;
-  c.strokeStyle = color;
-  c.stroke();
-
+  points.forEach((v, i) => i ? c.lineTo(x(i), y(v)) : c.moveTo(x(i), y(v)));
+  c.lineWidth = 2.5; c.strokeStyle = color; c.stroke();
   c.fillStyle = color;
-  c.beginPath();
-  c.arc(
-    x(points.length-1),
-    y(points.at(-1)),
-    4,
-    0,
-    Math.PI*2
-  );
-  c.fill();
-
+  c.beginPath(); c.arc(x(points.length - 1), y(points.at(-1)), 4, 0, Math.PI * 2); c.fill();
   if (!bg) {
-    c.fillStyle = '#7a8494';
-    c.font = '11px Segoe UI,Arial';
-
-    c.fillText(
-      'Latest: ' + points.at(-1).toFixed(1),
-      pad,
-      13
-    );
+    c.fillStyle = '#7a8494'; c.font = '11px Segoe UI,Arial';
+    c.fillText('Latest: ' + points.at(-1).toFixed(1), pad, 13);
   }
 }
 
 function drawCharts() {
-  series(
-    'overviewCanvas',
-    state.S6.temps,
-    '#fff',
-    0,14,true
-  );
-
-  series(
-    'tempChart',
-    state.S6.temps,
-    '#d97706',
-    0,14
-  );
-
-  series(
-    'humChart',
-    state.S6.hums,
-    '#0891b2',
-    0,100
-  );
+  series('overviewCanvas', state.S6.temps, '#fff', 0, 14, true);
+  series('tempChart',      state.S6.temps, '#d97706', 0, 14);
+  series('humChart',       state.S6.hums,  '#0891b2', 0, 100);
 }
 
 function switchChart(t) {
-  $('tempChart').style.display =
-    t === 'temp' ? 'block' : 'none';
-
-  $('humChart').style.display =
-    t === 'hum' ? 'block' : 'none';
-
-  $('tabTemp').classList.toggle(
-    'active',
-    t === 'temp'
-  );
-
-  $('tabHum').classList.toggle(
-    'active',
-    t === 'hum'
-  );
-
+  $('tempChart').style.display = t === 'temp' ? 'block' : 'none';
+  $('humChart').style.display  = t === 'hum'  ? 'block' : 'none';
+  $('tabTemp').classList.toggle('active', t === 'temp');
+  $('tabHum').classList.toggle('active',  t === 'hum');
   drawCharts();
 }
 
+// ─── DODAG CANVAS ─────────────────────────────────────────────────────────────
 function drawDodag() {
-  const {c,w,h} = canvas('dodagCanvas');
+  const {c, w, h} = canvas('dodagCanvas');
   const points = {
-    root:[0.50,0.11],
-    routerA:[0.18,0.43],
-    routerB:[0.50,0.43],
-    routerC:[0.82,0.43],
-    S1:[0.09,0.79],
-    S2:[0.27,0.79],
-    S3:[0.41,0.79],
-    S4:[0.59,0.79],
-    S5:[0.73,0.79],
-    S6:[0.91,0.79]
+    root:    [0.50,0.11], routerA:[0.18,0.43], routerB:[0.50,0.43], routerC:[0.82,0.43],
+    S1:[0.09,0.79], S2:[0.27,0.79], S3:[0.41,0.79],
+    S4:[0.59,0.79], S5:[0.73,0.79], S6:[0.91,0.79]
   };
-
-  const pos = id => ({
-    x:w * points[id][0],
-    y:h * points[id][1]
-  });
-
-  const isUpVisible = dodag.view !== 'down';
+  const pos = id => ({ x: w * points[id][0], y: h * points[id][1] });
+  const isUpVisible   = dodag.view !== 'down';
   const isDownVisible = dodag.view !== 'up';
-  const links = Object.entries(DODAG_PARENT);
 
-  c.save();
-  c.lineWidth = 1;
-  c.strokeStyle = '#eef2f6';
-  c.setLineDash([4,6]);
-  for (const y of [h*.11,h*.43,h*.79]) {
-    c.beginPath();
-    c.moveTo(18,y);
-    c.lineTo(w-18,y);
-    c.stroke();
-  }
-  c.setLineDash([]);
-  c.restore();
+  c.save(); c.lineWidth = 1; c.strokeStyle = '#eef2f6'; c.setLineDash([4,6]);
+  for (const y of [h*.11, h*.43, h*.79]) { c.beginPath(); c.moveTo(18,y); c.lineTo(w-18,y); c.stroke(); }
+  c.setLineDash([]); c.restore();
 
-  c.fillStyle = '#91a0b5';
-  c.textAlign = 'left';
-  c.font = '10px Segoe UI,Arial';
+  c.fillStyle = '#91a0b5'; c.textAlign = 'left'; c.font = '10px Segoe UI,Arial';
   c.fillText('RANK 1  ·  ROOT', 16, 17);
   c.fillText('RANK 2  ·  ZONE ROUTERS', 16, h*.30);
   c.fillText('RANK 3  ·  SENSOR NODES', 16, h*.66);
 
-  for (const [child,parent] of links) {
-    const a = pos(parent);
-    const b = pos(child);
+  for (const [child, parent] of Object.entries(DODAG_PARENT)) {
+    const a = pos(parent), b = pos(child);
     const active = child.startsWith('S') ? online(child) : true;
-
-    c.beginPath();
-    c.moveTo(a.x,a.y);
-    c.lineTo(b.x,b.y);
+    c.beginPath(); c.moveTo(a.x,a.y); c.lineTo(b.x,b.y);
     c.strokeStyle = active ? '#bac8dc' : '#e1e6ef';
-    c.lineWidth = active ? 2.8 : 1.6;
-    c.stroke();
-
-    const drawArrow = (from,to,color,offset) => {
-      const dx = to.x-from.x;
-      const dy = to.y-from.y;
-      const len = Math.hypot(dx,dy) || 1;
-      const ux = dx/len, uy = dy/len;
-      const nx = -uy, ny = ux;
-      const x = from.x + dx*.52 + nx*offset;
-      const y = from.y + dy*.52 + ny*offset;
-      const size = 6.3;
+    c.lineWidth = active ? 2.8 : 1.6; c.stroke();
+    const drawArrow = (from, to, color, offset) => {
+      const dx=to.x-from.x, dy=to.y-from.y, len=Math.hypot(dx,dy)||1;
+      const ux=dx/len, uy=dy/len, nx=-uy, ny=ux;
+      const x=from.x+dx*.52+nx*offset, y=from.y+dy*.52+ny*offset, sz=6.3;
       c.beginPath();
-      c.moveTo(x+ux*size, y+uy*size);
-      c.lineTo(x-ux*size*.65 + nx*size*.53, y-uy*size*.65 + ny*size*.53);
-      c.lineTo(x-ux*size*.65 - nx*size*.53, y-uy*size*.65 - ny*size*.53);
-      c.closePath();
-      c.fillStyle = color;
-      c.fill();
+      c.moveTo(x+ux*sz, y+uy*sz);
+      c.lineTo(x-ux*sz*.65+nx*sz*.53, y-uy*sz*.65+ny*sz*.53);
+      c.lineTo(x-ux*sz*.65-nx*sz*.53, y-uy*sz*.65-ny*sz*.53);
+      c.closePath(); c.fillStyle=color; c.fill();
     };
-
-    if (isUpVisible && active) drawArrow(b,a,'#06b6d4',6);
-    if (isDownVisible && active) drawArrow(a,b,'#f59e0b',-6);
+    if (isUpVisible   && active) drawArrow(b, a, '#06b6d4',  6);
+    if (isDownVisible && active) drawArrow(a, b, '#f59e0b', -6);
   }
 
   const now = performance.now();
-  dodag.packets = dodag.packets.filter(packet => now - packet.start < packet.duration);
-
-  for (const packet of dodag.packets) {
-    if (dodag.view === 'up' && packet.kind === 'down') continue;
-    if (dodag.view === 'down' && packet.kind !== 'down') continue;
-
-    const start = pos(packet.path[0]);
-    const middle = pos(packet.path[1]);
-    const end = pos(packet.path[2]);
-    const d1 = Math.hypot(middle.x-start.x, middle.y-start.y);
-    const d2 = Math.hypot(end.x-middle.x, end.y-middle.y);
-    const fraction = Math.min(1,Math.max(0,(now-packet.start)/packet.duration));
-    const distance = fraction*(d1+d2);
-    const from = distance < d1 ? start : middle;
-    const to = distance < d1 ? middle : end;
-    const step = distance < d1 ? distance/Math.max(d1,1) : (distance-d1)/Math.max(d2,1);
-    const x = from.x+(to.x-from.x)*step;
-    const y = from.y+(to.y-from.y)*step;
-    const color = packet.kind === 'down'
-      ? '#f59e0b'
-      : packet.kind === 'ack' ? '#10b981' : '#06b6d4';
-
-    c.save();
-    c.globalAlpha = packet.demonstration ? .78 : 1;
-    c.shadowColor = color;
-    c.shadowBlur = 14;
-    c.fillStyle = color;
-    c.beginPath();
-    c.arc(x,y,6.5,0,Math.PI*2);
-    c.fill();
-    c.shadowBlur = 0;
-    c.fillStyle = '#fff';
-    c.beginPath();
-    c.arc(x,y,2.1,0,Math.PI*2);
-    c.fill();
+  dodag.packets = dodag.packets.filter(pk => now - pk.start < pk.duration);
+  for (const pk of dodag.packets) {
+    if (dodag.view === 'up'   && pk.kind === 'down') continue;
+    if (dodag.view === 'down' && pk.kind !== 'down') continue;
+    const s = pos(pk.path[0]), m = pos(pk.path[1]), e = pos(pk.path[2]);
+    const d1 = Math.hypot(m.x-s.x, m.y-s.y), d2 = Math.hypot(e.x-m.x, e.y-m.y);
+    const frac = Math.min(1, Math.max(0, (now - pk.start) / pk.duration));
+    const dist = frac * (d1 + d2);
+    const from = dist < d1 ? s : m, to = dist < d1 ? m : e;
+    const step = dist < d1 ? dist / Math.max(d1,1) : (dist-d1) / Math.max(d2,1);
+    const px = from.x + (to.x-from.x)*step, py = from.y + (to.y-from.y)*step;
+    const col = pk.kind === 'down' ? '#f59e0b' : pk.kind === 'ack' ? '#10b981' : '#06b6d4';
+    c.save(); c.globalAlpha = pk.demonstration ? .78 : 1;
+    c.shadowColor=col; c.shadowBlur=14; c.fillStyle=col;
+    c.beginPath(); c.arc(px,py,6.5,0,Math.PI*2); c.fill();
+    c.shadowBlur=0; c.fillStyle='#fff';
+    c.beginPath(); c.arc(px,py,2.1,0,Math.PI*2); c.fill();
     c.restore();
   }
 
   for (const id of Object.keys(points)) {
     const {x,y} = pos(id);
-    const leaf = id.startsWith('S');
+    const leaf   = id.startsWith('S');
     const active = !leaf || online(id);
     const radius = leaf ? 15.5 : 21;
-    const fill = leaf
-      ? active ? ZONES[NODE_ZONE[id]].color : '#cbd5e1'
-      : id === 'root' ? '#334155' : '#8b5cf6';
-
-    c.beginPath();
-    c.arc(x,y,radius+3,0,Math.PI*2);
-    c.fillStyle = '#fff';
-    c.fill();
-    c.beginPath();
-    c.arc(x,y,radius,0,Math.PI*2);
-    c.fillStyle = fill;
-    c.fill();
-
-    c.font = 'bold 11px Segoe UI,Arial';
-    c.textAlign = 'center';
-    c.textBaseline = 'middle';
-    c.fillStyle = '#fff';
-    c.fillText(id,x,y);
-
-    c.font = '10px Segoe UI,Arial';
-    c.fillStyle = active ? '#66758a' : '#9ca7b7';
-    if (leaf) {
-      c.fillText(active ? 'online' : 'offline',x,y+27);
-    } else if (id === 'root') {
-      c.fillText('border router',x,y+35);
-    } else {
-      c.fillText('rank 2',x,y+34);
-    }
+    const fill   = leaf
+      ? (active ? ZONES[NODE_ZONE[id]].color : '#cbd5e1')
+      : (id === 'root' ? '#334155' : '#8b5cf6');
+    c.beginPath(); c.arc(x,y,radius+3,0,Math.PI*2); c.fillStyle='#fff'; c.fill();
+    c.beginPath(); c.arc(x,y,radius,0,Math.PI*2);   c.fillStyle=fill;  c.fill();
+    c.font='bold 11px Segoe UI,Arial'; c.textAlign='center'; c.textBaseline='middle';
+    c.fillStyle='#fff'; c.fillText(id,x,y);
+    c.font='10px Segoe UI,Arial'; c.fillStyle = active ? '#66758a' : '#9ca7b7';
+    if (leaf) c.fillText(active ? 'online' : 'offline', x, y+27);
+    else if (id === 'root') c.fillText('border router', x, y+35);
+    else c.fillText('rank 2', x, y+34);
   }
 
   const badge = $('dodagLive');
@@ -2246,28 +1682,18 @@ function drawDodag() {
   badge.textContent = mqtt.isConnected() ? '● LIVE MQTT' : 'MQTT DISCONNECTED';
 }
 
-function animateDodag() {
-  drawDodag();
-  requestAnimationFrame(animateDodag);
-}
+function animateDodag() { drawDodag(); requestAnimationFrame(animateDodag); }
 
-function refresh() {
-  refreshNodes();
-  renderStats();
-  drawCharts();
-}
+function refresh() { refreshNodes(); renderStats(); drawCharts(); }
 
+// ─── BOOT ─────────────────────────────────────────────────────────────────────
 buildZones();
 setDodagView('both');
 refresh();
 connectBroker();
 requestAnimationFrame(animateDodag);
-
-setInterval(refresh,1500);
-
-window.addEventListener('resize', () => {
-  drawCharts();
-});
+setInterval(refresh, 1500);
+window.addEventListener('resize', drawCharts);
 </script>
 
 </body>

@@ -1,79 +1,104 @@
-import threading, time
-from sensors.zone_a import create_zone_a_nodes
-from sensors.zone_b import create_zone_b_nodes
-from sensors.zone_c import create_zone_c_nodes
-from rpl.dodag       import DODAG
-from rpl.visualizer  import DODAGVisualizer
-from application.alert_engine import AlertEngine
-from application.data_logger  import DataLogger
-from application.dashboard    import Dashboard
+import csv
+import json
+import time
+import uuid
+from pathlib import Path
 
-BROKER = "broker.hivemq.com"
+import paho.mqtt.client as mqtt
 
-if __name__ == "__main__":
-    print("=== Cold Chain Temperature Regulator ===")
-    print("Make sure mosquitto -c mosquitto.conf -v is running!")
-    print()
+BROKER   = "127.0.0.1"   # local Mosquitto
+PORT     = 1883
+LOG_FILE = Path(__file__).resolve().parent.parent / "logs" / "readings.csv"
 
-    # 1. Build DODAG
-    dodag = DODAG()
-    dodag.print_tree()
+WOKWI_S1_TEMP = "coldchain/lab-7b39f2/zoneA/S1/temperature"
 
-    # 2. Start sensor nodes
-    all_nodes = (
-        create_zone_a_nodes(BROKER) +
-        create_zone_b_nodes(BROKER) +
-        create_zone_c_nodes(BROKER)
-    )
-    nodes_dict = {n.node_id: n for n in all_nodes}
-    for n in all_nodes:
-        n.start()
-    print(f"[main] {len(all_nodes)} sensor nodes started")
+NODE_ZONES = {
+    "S1": "zoneA", "S2": "zoneA",
+    "S3": "zoneB", "S4": "zoneB",
+    "S5": "zoneC", "S6": "zoneC",
+}
 
-    # 3. Start application layer
-    alert   = AlertEngine(BROKER)
-    logger  = DataLogger(BROKER)
-    dash    = Dashboard(BROKER)
-    threading.Thread(target=alert.start,  daemon=True).start()
-    threading.Thread(target=logger.start, daemon=True).start()
-    threading.Thread(target=dash.start,   daemon=True).start()
 
-    # 4. DODAG visualizer in background thread
-    viz = DODAGVisualizer(dodag)
-    threading.Thread(target=viz.animate, daemon=True).start()
+def _make_client():
+    cid = "logger_" + uuid.uuid4().hex[:8]
+    if hasattr(mqtt, "CallbackAPIVersion"):
+        return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=cid)
+    return mqtt.Client(client_id=cid)
 
-    # 5. Demo command loop
-    print("\nDemo commands:")
-    print("  breach  → trigger S6 to +14°C")
-    print("  kill S5 → kill node S5 (LWT demo)")
-    print("  revive S5 → revive node S5")
-    print("  tree    → print DODAG tree")
-    print("  quit    → exit")
-    print()
 
-    while True:
-        cmd = input("> ").strip().lower()
-        if cmd == "breach":
-            nodes_dict["S6"].base_temp = 14
-            print("[Demo] S6 set to +14°C — breach should trigger in 5s")
-        elif cmd.startswith("kill "):
-            nid = cmd.split()[1].upper()
-            if nid in nodes_dict:
-                nodes_dict[nid].kill()
-                dodag.kill_node(nid)
-                print(f"[Demo] {nid} killed — LWT will fire")
-        elif cmd.startswith("revive "):
-            nid = cmd.split()[1].upper()
-            if nid in nodes_dict:
-                nodes_dict[nid].alive = True
-                nodes_dict[nid].base_temp = {
-                    "S1":-18,"S2":-20,"S3":2,
-                    "S4":4,"S5":6,"S6":6
-                }.get(nid, 6)
-                nodes_dict[nid].start()
-                dodag.revive_node(nid)
-        elif cmd == "tree":
-            dodag.print_tree()
-        elif cmd == "quit":
-            print("Shutting down.")
-            break
+class DataLogger:
+    # FIX: entire file was wrongly replaced by a copy of an old main.py.
+    # This is now the correct DataLogger that subscribes to MQTT and
+    # appends readings to a CSV file.
+
+    def __init__(self):
+        self.log_file = LOG_FILE
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        if not self.log_file.exists():
+            with self.log_file.open("w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow([
+                    "timestamp", "node", "zone",
+                    "temp", "hum", "event"
+                ])
+
+        self.client = _make_client()
+        self.client.on_connect = self._on_connect
+        self.client.on_message = self._on_message
+        self.client.reconnect_delay_set(min_delay=1, max_delay=10)
+        self.client.connect(BROKER, PORT, keepalive=60)
+        print(f"[DataLogger] Writing readings to {self.log_file}")
+
+    def _on_connect(self, client, userdata, flags, reason_code, properties=None):
+        if reason_code != 0:
+            print(f"[DataLogger] MQTT connection refused: {reason_code}")
+            return
+        client.subscribe("coldchain/+/+/temperature", qos=0)
+        client.subscribe(WOKWI_S1_TEMP, qos=0)
+        client.subscribe("coldchain/alerts/#", qos=0)
+
+    def _on_message(self, client, userdata, msg):
+        try:
+            data = json.loads(msg.payload)
+        except Exception:
+            return
+
+        if not isinstance(data, dict):
+            return
+
+        is_temp  = msg.topic.endswith("/temperature")
+        is_alert = msg.topic.startswith("coldchain/alerts/")
+
+        if not is_temp and not is_alert:
+            return
+
+        # For temperature messages validate the node
+        if is_temp:
+            node = data.get("node")
+            if node not in NODE_ZONES:
+                return
+            if node == "S1" and not data.get("controller"):
+                return
+
+        event = (
+            "breach"  if "/breach"  in msg.topic else
+            "recover" if "/recover" in msg.topic else
+            "reading"
+        )
+
+        with self.log_file.open("a", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow([
+                time.strftime("%Y-%m-%d %H:%M:%S"),
+                data.get("node", ""),
+                data.get("zone", ""),
+                data.get("temp", ""),
+                data.get("hum",  ""),
+                event
+            ])
+
+    def start(self):
+        self.client.loop_forever()
+
+    def stop(self):
+        self.client.disconnect()
+        self.client.loop_stop()
